@@ -127,7 +127,7 @@ def train():
                 loss_crc = loss_CRC(F_co, label, model.module.bag_classification)
                 loss_pic = loss_PIC(F_re, F_co, model.module.fusion_layer, model.module.bag_classification)
 
-                loss = loss_bag + 0.8 * loss_instance + 0.5 * loss_crc + 0.6 * loss_pic
+                loss = loss_bag + 0.8 * loss_instance + 0.6 * loss_crc + 0.6 * loss_pic
 
                 optimizer.zero_grad()
 
