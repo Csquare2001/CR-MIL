@@ -148,7 +148,7 @@ def train():
             predictions = torch.cat(all_predictions)
             # new_patch_labels = predictions
 
-            print('\n当前学习率')
+            print('\n')
             print(scheduler.get_last_lr())
             print("train_loss: {:.3f}   cla_loss: {:.3f}   mil_loss: {:.3f}   instance_loss: {:.3f}  cla_constra:{:.3f} mil_constra:{:.3f}".
                   format(train_loss_epoch/batchsize, cla_loss_epoch/batchsize, mil_loss_epoch/batchsize, instance_loss_epoch/batchsize,cla_constra_epoch/batchsize,mil_constra_epoch/batchsize))
