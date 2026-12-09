@@ -1,4 +1,4 @@
-## Confounding-aware rectified weakly supervised learning for EGFR genotyping via tumor CT images
+## Confounding-aware multiple instance learning with rectified pseudo-labeling for CT-based tumor genotype prediction
 A preliminary implementation of CR-MIL.
 
 
