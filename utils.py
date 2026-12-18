@@ -67,88 +67,92 @@ class Instance_CE(nn.Module):
         return loss_student
 
 
+
 class compute_L_CRC(nn.Module):
     def __init__(self):
         super(compute_L_CRC, self).__init__()
-    
+
     def forward(self, F_nc, bag_labels, classifier_B):
         """
-        Compute the CRC loss.
+        Compute the CRC loss based on KL divergence.
 
         Args:
-            F_nc: [B, 1, d]
-            bag_labels: tensor of shape [B]
+            F_nc: Confounding bag features, [B, 1, d]
+            bag_labels: Bag-level labels, [B] (unused)
             classifier_B: Bag-level classifier head
-
-        Returns:
-            L_NCD: scalar tensor
         """
-        Wr_labels = 1-bag_labels
         preds = classifier_B(F_nc)
-        loss = F.cross_entropy(preds, Wr_labels)
+
+        # Compute log probabilities
+        log_probs = F.log_softmax(preds, dim=-1)
+
+        # Construct a discrete uniform distribution
+        C = preds.shape[-1]
+        uniform_probs = torch.full_like(preds, 1.0 / C)
+
+        # Compute KL divergence
+        loss = F.kl_div(
+            log_probs,
+            uniform_probs,
+            reduction='batchmean'
+        )
+
         return loss
 
 
 
-def CMD(x1, x2, k=4):
-    mx1 = torch.mean(x1, 0)
-    mx2 = torch.mean(x2, 0)
-    sx1 = x1 - mx1
-    sx2 = x2 - mx2
-    dm = matchnorm(mx1, mx2)
-    scms = dm
-    for i in range(k - 1):
-        scms += scm(sx1, sx2, i + 2)
-    return scms
-
-def matchnorm(x1, x2):
-    print(x1, x2)
-    power = torch.pow(x1 - x2, 2)
-    summed = torch.sum(power)
-    sqrt = summed ** (0.5)
-    return sqrt
-
-def scm(sx1, sx2, k):
-    ss1 = torch.mean(torch.pow(sx1, k), 0)
-    ss2 = torch.mean(torch.pow(sx2, k), 0)
-    return matchnorm(ss1, ss2)
 
 class compute_L_PIC(nn.Module):
     def __init__(self):
         super(compute_L_PIC, self).__init__()
-        self.loss_mse = nn.MSELoss()
 
-    def forward(self, F_c, F_nc, fusion_layer, classifier_B, k_moments=5):
+    def forward(self, F_c, F_nc, classifier_B_re, classifier_B):
         """
-        Compute the PIC loss.
+        Compute the perturbation invariance constraint (PIC) loss.
 
         Args:
-            F_c: Causal features [B, d]
-            F_nc: Non-causal features [B, d] 
-            fusion_layer: Fusion layer to combine F_c and F_nc
-            classifier_B: Bag-level classifier head
-            k_moments: Number of moments to consider (default is 5)
+            F_c: Task-relevant features [B, d]
+            F_nc: Confounding features [B, d]
+            classifier_B_re: Task-relevant bag-level classifier head
+            classifier_B: Integrated bag-level classifier head
 
         Returns:
-            L_CPI: scalar tensor
+            L_PIC: Scalar tensor
         """
         B, D = F_c.shape
-        loss_total = 0.0
 
-        for m in range(B):
-            f_c_m = F_c[m].unsqueeze(0)  # [1, d]
-            z_c = classifier_B(f_c_m)     # [1, num_classes]
+        if B < 2:
+            return F_c.sum() * 0.0
 
-            for n in range(B):
-                f_nc_n = F_nc[n].unsqueeze(0)  # [1, d]
-                # Fusion: concatenate and transform
-                f_fused = fusion_layer(torch.cat([f_c_m, f_nc_n], dim=1))  # [1, d_fused]
-                z_comb = classifier_B(f_fused)  # [1, num_classes]
-                
-                loss_total += self.loss_mse(z_c, z_comb)
+        # Predictions of task-relevant features
+        z_re = classifier_B_re(F_c)  # [B, C]
+        p_re = F.softmax(z_re, dim=-1)
 
-        L_CI = loss_total / (B * B)
-        return L_CI
+        # Generate all valid pairs (i, r), where i != r
+        mask = ~torch.eye(B, dtype=torch.bool, device=F_c.device)
+        i, r = torch.where(mask)
+
+        # Construct perturbed bag features
+        F_perturbed = torch.cat(
+            [F_c[i], F_nc[r]], dim=-1
+        )  # [B*(B-1), 2d]
+
+        # Predictions of perturbed bag features
+        z_perturbed = classifier_B(F_perturbed)
+        log_p_perturbed = F.log_softmax(z_perturbed, dim=-1)
+
+        # Match the corresponding task-relevant predictions
+        p_target = p_re[i]  # [B*(B-1), C]
+
+        # Compute KL(P_re || P_perturbed)
+        L_PIC = F.kl_div(
+            log_p_perturbed,
+            p_target,
+            reduction='batchmean'
+        )
+
+        return L_PIC
+
 
 
 def linear_combination(x, y, epsilon):
