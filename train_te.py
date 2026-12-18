@@ -1,280 +1,313 @@
+from contextlib import nullcontext
+from pathlib import Path
+
+# Set the visible GPU before importing PyTorch. Override via environment if needed.
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "3")
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from sklearn.metrics import confusion_matrix, roc_auc_score
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from datasets import dataset_npy
-from torch.utils.data import DataLoader
 from models.CR_MIL import CR_MIL as create_model
-from torchnet import meter
-from utils import PatchCrossEntropyLoss,TripletLoss,Instance_CE, compute_L_PIC, compute_L_CRC, LabelSmoothingCrossEntropy
-from sklearn.metrics import roc_curve, auc, roc_auc_score
-import torch
-import sys
-import torch.optim.lr_scheduler as lr_scheduler
-import math,sys
-import numpy as np
-import random
-import os
-import torch.nn.functional as F
+from utils import (
+    Instance_CE,
+    LabelSmoothingCrossEntropy,
+    compute_L_CRC,
+    compute_L_PIC,
+)
 
-sys.path.append("model")
-os.environ["CUDA_VISIBLE_DEVICES"] = "3"
-device = torch.device('cuda:0'); device_ids = [0]
 
+# ============================================================
+# 1. Configuration
+# ============================================================
+
+MODEL_NAME = "CR-MIL-final"
+DATA_ROOT = "data/data_all"
+SPLIT_ROOT = "data/split_all"
+DATA_SPLITS = ["12345", "23451", "34512", "45123", "51234"]
+RESULT_ROOT = Path("./results_xk_xxx/fd-cau")
+DRAW_ROOT = Path("./draw_kl_agg2")
+
+BATCH_SIZE = 8
+VAL_BATCH_SIZE = 3
+NUM_WORKERS = 2
+SEED = 42
+EPOCHS = 100
+LR = 1e-4
+LRF = 0.01
+WEIGHT_DECAY = 5e-5
+
+LAMBDA_INSTANCE = 0.8
+LAMBDA_CRC = 0.6
+LAMBDA_PIC = 0.6
+PSEUDO_LABEL_START = 11  # Zero-based epoch; equivalent to epoch > 10.
+DRAW_START = 80
+DEBUG_ANOMALY = False
+
+DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+
+# ============================================================
+# 2. Utilities
+# ============================================================
 
 def setup_seed(seed):
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    np.random.seed(seed)
     random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
-loss_lsce = LabelSmoothingCrossEntropy()
-loss_fn = PatchCrossEntropyLoss()
-loss_ce = Instance_CE()
-loss_triplet = TripletLoss()
-loss_constritive = torch.nn.TripletMarginLoss(margin=0.8)
-loss_kl = torch.nn.KLDivLoss(size_average = False)
-log_sm = torch.nn.LogSoftmax(dim = 1)
-adversarial_loss = torch.nn.BCELoss()
-loss_mse = torch.nn.MSELoss()
-loss_CRC = compute_L_CRC()
-loss_PIC = compute_L_PIC()
-weight= 1
+def build_loader(dataset, batch_size, shuffle):
+    return DataLoader(
+        dataset, batch_size=batch_size, shuffle=shuffle,
+        num_workers=NUM_WORKERS, pin_memory=DEVICE.type == "cuda",
+    )
 
 
-
-def train():
-    torch.autograd.set_detect_anomaly(True)
-    train_data_root = "data/data_all"
-    print("************************************************")
-    data_split_path="data/split_all"
-    data_split = ['12345','23451','34512','45123','51234']
-    for i in range(0, 5):
-        print("*****ROUND--{}*****".format(i))
-        batchsize = 8
-        seed = 42
-        setup_seed(seed)
-        train_data = dataset_npy(train_data_root,data_split_path,data_split[i],is_transform=True, train=True)
-        print(len(train_data))
-        model=create_model()
-        model = torch.nn.DataParallel(model, device_ids=device_ids).cuda()#must have decica[0],the main card
-        print("model:",next(model.parameters()).device)
-        model_name="CR-MIL-final"
-        print(model_name)
-        epochs=100
-        lrf=0.01; lr = 0.0001
-        pg = [p for p in model.parameters() if p.requires_grad]
-        optimizer = torch.optim.Adam(pg, lr=lr, weight_decay=5E-5)
-        lf = lambda x: ((1 + math.cos(x * math.pi / epochs)) / 2) * (1 - lrf) + lrf  # cosine
-        scheduler = lr_scheduler.LambdaLR(optimizer, lr_lambda=lf)
-
-        va_acc_list = [];va_acu_list = []
-        test_acc_list=[];test_acu_list=[]
-        if not os.path.exists(
-                './results_xk_xxx/fd-cau/{}-{}-{}-{}/{}'.format(model_name,batchsize,lr,seed,data_split[i])):
-            os.makedirs(
-                './results_xk_xxx/fd-cau/{}-{}-{}-{}/{}'.format(model_name,batchsize,lr,seed,data_split[i]))
-        submit_path =  './results_xk_xxx/fd-cau/{}-{}-{}-{}/{}/'.format(model_name,batchsize,lr,seed,data_split[i])
-        submit_file_name = '{}-{}-{}-{}-{}.csv'.format(model_name,batchsize,lr,seed,weight)
-        csv_file = open(submit_path + submit_file_name, 'w')
-        csv_file.write("epoch, va_auc, va_acc, va_sens, va_spec\n")
+def update_pseudo_labels(dataset, predictions):
+    """Use image paths rather than shuffled DataLoader positions."""
+    missing = [path for path in dataset.imgs if str(path) not in predictions]
+    if missing:
+        raise ValueError(f"Missing pseudo-labels for {len(missing)} images: {missing[:3]}")
+    dataset.update_labels({path: predictions[str(path)] for path in dataset.imgs})
 
 
-        for epoch in range(epochs):
-            model.train()
-            train_loss_epoch,cla_loss_epoch,mil_loss_epoch,instance_loss_epoch,cla_constra_epoch,mil_constra_epoch = 0.,0.,0.,0.,0.,0.
-            all_predictions = []
-            if(epoch > 10):
-                new_patch_labels = {}
-                start = 0
-                for img_path in train_data.imgs:
-                    end = start + 1
-                    new_patch_labels[img_path] = predictions[start:end].detach().numpy()
-                    start = end
-                train_data.update_labels(new_patch_labels)
-                # print(predictions.shape)          # 1593*196
-
-            train_dataloader = DataLoader(train_data, batch_size=batchsize, shuffle=True, num_workers=2)
-            if (epoch >= 80):
-                if not os.path.exists('./draw_kl_agg2/{}/{}'.format(model_name,data_split[i])):
-                    os.makedirs('./draw_kl_agg2/{}/{}'.format(model_name,data_split[i]))
-                submit_draw_path = './draw_kl_agg2/{}/{}'.format(model_name,data_split[i])
-                submit_draw_filename = '/epoch_{}_output.txt'.format(epoch)
-
-            for step, (data, label, img_path, patch_label, _) in enumerate(tqdm(train_dataloader)):
-
-                # print(data.shape)
-                cla_constra = 0
-                mil_constra = 0
-
-                label = torch.LongTensor(label).to(device)
-
-                ### model output
-                instance_pred, uncertainty, ConScore, topk_indices, F_re, F_co, bag_pred = model(data)
-                # print(instance_pred.shape)
-                belief = instance_pred  
-                pseudo_label = belief[..., 1]
-
-                all_predictions.append(pseudo_label.cpu())
-                Lce = loss_ce(belief, patch_label.to(device))
-                loss_instance = torch.mean(torch.exp(-uncertainty)*Lce)
-
-                #################################################################################################
-                loss_bag = loss_lsce(bag_pred, label)
-                # loss_cls = loss_lsce(cls_token, label)
-
-                # print(F_nc.shape, label.shape)
-                loss_crc = loss_CRC(F_co, label, model.module.bag_classification)
-                loss_pic = loss_PIC(F_re, F_co, model.module.fusion_layer, model.module.bag_classification)
-
-                loss = loss_bag + 0.8 * loss_instance + 0.6 * loss_crc + 0.6 * loss_pic
-
-                optimizer.zero_grad()
-
-                loss.backward()
-                optimizer.step()
-
-                # train_dataloader = DataLoader(train_data, batch_size=batchsize, shuffle=True, num_workers=2)
-                train_loss_epoch+=loss.item();mil_loss_epoch+=loss_bag.item();instance_loss_epoch+=loss_instance.item();cla_constra_epoch+=cla_constra;mil_constra_epoch+=mil_constra
-
-                if (epoch >= 80):
-                    with open(submit_draw_path+submit_draw_filename, 'a') as f:
-                        for index in range(len(data)):
-                            f.write(f"Training data: {img_path[index]}\n")
-                            f.write(f"label matrix: {patch_label[index]}\n")
-                            f.write(f"preds matrix: {pseudo_label[index]}\n")
-                            f.write(f"uncertainty matrix:{uncertainty[index]}\n")
-                            f.write(f"----------------------------------------------------------------------\n")
-            predictions = torch.cat(all_predictions)
-            # new_patch_labels = predictions
-
-            print('\n')
-            print(scheduler.get_last_lr())
-            print("train_loss: {:.3f}   cla_loss: {:.3f}   mil_loss: {:.3f}   instance_loss: {:.3f}  cla_constra:{:.3f} mil_constra:{:.3f}".
-                  format(train_loss_epoch/batchsize, cla_loss_epoch/batchsize, mil_loss_epoch/batchsize, instance_loss_epoch/batchsize,cla_constra_epoch/batchsize,mil_constra_epoch/batchsize))
-            scheduler.step()
+def uncertainty_weighted_loss(instance_pred, uncertainty, patch_label, criterion):
+    lce = criterion(instance_pred, patch_label)
+    # Align [B, N] with [B, N, 1] to prevent accidental broadcasting.
+    if lce.shape == uncertainty.shape[:-1]:
+        lce = lce.unsqueeze(-1)
+    elif lce.ndim != 0 and lce.shape not in (uncertainty.shape, instance_pred.shape):
+        raise ValueError(f"Unexpected Instance_CE shape: {lce.shape}; uncertainty: {uncertainty.shape}")
+    # Preserve the original behavior if the custom criterion returns a scalar.
+    return (torch.exp(-uncertainty) * lce).mean()
 
 
-            # pat_train_data  = dataset_npy(train_data_root, data_split_path, data_split[i], is_transform=False, train=True)
-            pat_val_data = dataset_npy(train_data_root, data_split_path, data_split[i], is_transform=False, val=True)        # 612
-            pat_fy_data = dataset_npy(train_data_root, data_split_path, data_split[i], is_transform=False, test3=True)
-            pat_pub_data = dataset_npy(train_data_root, data_split_path, data_split[i], is_transform=False, test1=True)
-
-            # tr_auc, tr_acc, tr_sens, tr_spec, tr_los,tr_score,tr_lab,tr_false, tr_name = val(model, pat_train_data)
-            va_auc, va_acc, va_sens, va_spec, va_los, va_score, va_lab, va_false, va_name = val(model, pat_val_data)
-            fy_auc, fy_acc, fy_sens, fy_spec, fy_los, fy_score, fy_lab, fy_false, fy_name = val(model, pat_fy_data)
-            pub_auc, pub_acc, pub_sens, pub_spec, pub_los, pub_score, pub_lab, pub_false, pub_name = val(model, pat_pub_data)
+def save_scores(path, names, scores, labels):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["name", "score", "label"])
+        writer.writerows(zip(names, scores, labels))
 
 
-            va_acc_list.append(va_acc); va_acu_list.append(va_auc)
-            print("-----------------", va_auc.shape)
+# ============================================================
+# 3. Training for one epoch
+# ============================================================
 
-            print('******************Epoch: ', epoch, '******************')
-            # print("train_loss: {:.3f}, train_auc:{:.3f},train_acc: {:.3f}".format(tr_los, tr_auc, tr_acc))
-            print("val_loss: {:.3f}, val_auc:{:.3f},val_acc: {:.3f}".format( va_los,va_auc,va_acc ))
-            # print("te_loss: {:.3f}, te_auc:{:.3f},te_acc: {:.3f}".format(te_los, te_auc, te_acc))
+def train_one_epoch(model, loader, optimizer, criteria, draw_path=None):
+    model.train()
+    loss_bag_fn, loss_instance_fn, loss_crc_fn, loss_pic_fn = criteria
+    totals = dict(loss=0.0, bag=0.0, instance=0.0, crc=0.0, pic=0.0)
+    predictions = {}
+    num_samples = 0
 
-            if not os.path.exists(
-                    submit_path + 'va'):
-                os.makedirs(
-                      submit_path + 'va')
+    if draw_path is not None:
+        draw_path.parent.mkdir(parents=True, exist_ok=True)
+    context = draw_path.open("w", encoding="utf-8") if draw_path else nullcontext()
 
-            np.savetxt(submit_path + 'va/{}-{}-{}-{}va_score.csv'.format(batchsize, lr, seed, epoch),
-                       np.concatenate([va_name, va_score, va_lab], axis=1), fmt="%s", delimiter=',',
-                       header="name,score,label", comments='')
+    with context as draw_file:
+        for data, label, img_path, patch_label, _ in tqdm(loader, desc="Train"):
+            data = data.to(DEVICE, non_blocking=True)
+            label = label.to(DEVICE, dtype=torch.long, non_blocking=True).reshape(-1)
+            patch_label = patch_label.to(DEVICE, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+
+            # Forward propagation
+            instance_pred, uncertainty, ConScore, topk_indices, F_re, F_co, bag_pred = model(data)
+
+            # IPR: preserve the original uncertainty weighting and soft pseudo-labels.
+            loss_instance = uncertainty_weighted_loss(
+                instance_pred, uncertainty, patch_label, loss_instance_fn
+            )
+            pseudo_label = instance_pred[..., 1].detach().cpu()
+            for index, path in enumerate(img_path):
+                predictions[str(path)] = pseudo_label[index:index + 1].numpy().copy()
+
+            # CBE: revised CRC and PIC classifier interfaces.
+            loss_bag = loss_bag_fn(bag_pred, label)
+            loss_crc = loss_crc_fn(F_co, label, model.bag_classification_co)
+            loss_pic = loss_pic_fn(
+                F_re, F_co, model.bag_classification_re, model.bag_classification
+            )
+
+            loss = (
+                loss_bag
+                + LAMBDA_INSTANCE * loss_instance
+                + LAMBDA_CRC * loss_crc
+                + LAMBDA_PIC * loss_pic
+            )
+
+            loss.backward()
+            optimizer.step()
+
+            batch_size = label.numel()
+            num_samples += batch_size
+            for key, value in zip(totals, (loss, loss_bag, loss_instance, loss_crc, loss_pic)):
+                totals[key] += value.item() * batch_size
+
+            if draw_file is not None:
+                uncertainty_cpu = uncertainty.detach().cpu()
+                patch_label_cpu = patch_label.detach().cpu()
+                for index, path in enumerate(img_path):
+                    draw_file.write(
+                        f"Training data: {path}\n"
+                        f"label matrix: {patch_label_cpu[index]}\n"
+                        f"preds matrix: {pseudo_label[index]}\n"
+                        f"uncertainty matrix: {uncertainty_cpu[index]}\n"
+                        + "-" * 70 + "\n"
+                    )
+
+    if num_samples == 0:
+        raise ValueError("Training dataset is empty.")
+    return {key: value / num_samples for key, value in totals.items()}, predictions
 
 
-
-            if not os.path.exists(
-                    submit_path + 'fy'):
-                os.makedirs(
-                      submit_path + 'fy')
-
-            np.savetxt(submit_path + 'fy/{}-{}-{}-{}fy_score.csv'.format(batchsize, lr, seed, epoch),
-                       np.concatenate([fy_name, fy_score, fy_lab], axis=1), fmt="%s", delimiter=',',
-                       header="name,score,label", comments='')
-
-
-
-            if not os.path.exists(
-                    submit_path + 'pub'):
-                os.makedirs(
-                      submit_path + 'pub')
-
-            np.savetxt(submit_path + 'pub/{}-{}-{}-{}pub_score.csv'.format(batchsize, lr, seed, epoch),
-                       np.concatenate([pub_name, pub_score, pub_lab], axis=1), fmt="%s", delimiter=',',
-                       header="name,score,label", comments='')
-
-
-
-            csv_file.write(
-                str(epoch) + ',' + str(va_auc) + ',' + str(va_acc) + ',' + str(va_sens) + ',' + str(va_spec) + ',' + \
-                str(fy_auc) + ',' + str(fy_acc) + ',' + str(fy_sens) + ',' + str(fy_spec) + ',' + \
-                str(pub_auc) + ',' + str(pub_acc) + ',' + str(pub_sens) + ',' + str(pub_spec) + '\n')
-
-
-
-
+# ============================================================
+# 4. Patient-level validation
+# ============================================================
 
 @torch.no_grad()
-def val(model, data):
+def val(model, loader, criterion):
+    """Aggregate mutation probabilities by patient ID (dataset's fifth field).
 
-
-    dataloader = DataLoader(data, 3, shuffle=False, num_workers=2)
-    print(len(data))
-    if isinstance(model, torch.nn.DataParallel):
-        model = model.module
+    The original script assumed each consecutive three slices was one patient.
+    This version requires the fifth field to be a stable patient identifier.
+    """
     model.eval()
+    patients = {}
+    loss_total, num_samples = 0.0, 0
 
-    loss_av = meter.AverageValueMeter()
-    confusion_matrix = meter.ConfusionMeter(2)
-    false_name = []
-    score = np.array([]).reshape(0, 1)
-    lab = np.array([]).reshape(0, 1)
-    name = np.array([]).reshape(0, 1)
+    for data, label, _, _, patient_names in loader:
+        data = data.to(DEVICE, non_blocking=True)
+        label = label.to(DEVICE, dtype=torch.long, non_blocking=True).reshape(-1)
+        *_, bag_pred = model(data)
+        probs = F.softmax(bag_pred, dim=-1)[:, 1].cpu().numpy()
+        labels = label.cpu().numpy()
+
+        if not np.isfinite(probs).all():
+            raise FloatingPointError("Non-finite validation probabilities.")
+
+        loss_total += criterion(bag_pred, label).item() * len(labels)
+        num_samples += len(labels)
+
+        for name, prob, target in zip(patient_names, probs, labels):
+            name = str(name)
+            entry = patients.setdefault(name, {"label": int(target), "scores": []})
+            if entry["label"] != int(target):
+                raise ValueError(f"Conflicting labels for patient ID {name!r}.")
+            entry["scores"].append(float(prob))
+
+    if not patients:
+        raise ValueError("Validation dataset is empty.")
+
+    # Fail explicitly if dataset IDs do not support the original three-slice protocol.
+    invalid = [(name, len(entry["scores"])) for name, entry in patients.items()
+               if len(entry["scores"]) != 3]
+    if invalid:
+        raise ValueError(
+            "Expected three slices per patient. Check dataset_npy's fifth field "
+            f"and patient grouping: {invalid[:5]}"
+        )
+
+    names = list(patients)
+    scores = np.asarray([np.mean(patients[name]["scores"]) for name in names])
+    labels = np.asarray([patients[name]["label"] for name in names])
+    # Matches argmax of two-class probabilities: ties predict class 0.
+    preds = (scores > 0.5).astype(int)
+    tn, fp, fn, tp = confusion_matrix(labels, preds, labels=[0, 1]).ravel()
+
+    metrics = {
+        "auc": roc_auc_score(labels, scores) if np.unique(labels).size == 2 else float("nan"),
+        "acc": (tn + tp) / len(labels),
+        "sens": tp / (tp + fn) if tp + fn else float("nan"),
+        "spec": tn / (tn + fp) if tn + fp else float("nan"),
+        "loss": loss_total / num_samples,
+    }
+    return metrics, names, scores, labels
 
 
-    for ii, (input, label, _, patch_label, name1) in enumerate(dataloader):
-        input = input.to(device)
-        label3 = label.to(device)
-        patch_label = patch_label.to(device)
-        name1 = np.array(list(name1))
+# ============================================================
+# 5. Cross-validation
+# ============================================================
 
-        instance_pred, uncertainty, CauScore, topk_indices, F_c, F_nc, bag_pred = model(input)
+def train():
+    torch.autograd.set_detect_anomaly(DEBUG_ANOMALY)
+    print(f"Device: {DEVICE}")
+    metric_names = ("auc", "acc", "sens", "spec")
 
-        pro = torch.nn.functional.softmax(bag_pred, dim=1)
-        cla = torch.mean(pro, dim=0).view(1, 2).detach()  # tensor([[0.5952, 0.4048]])
-        _, pred = cla.max(1)  # predict result
-        if (pred == label[0]).item() != True:
-            false_name.append(data.imgs[ii * 3].split('/')[-1].split('.')[-2].split('_')[-2])
+    for fold, split in enumerate(DATA_SPLITS, start=1):
+        setup_seed(SEED)
+        print(f"\n{'=' * 20} Fold {fold}: {split} {'=' * 20}")
 
-        cla_np = np.mean(pro[:, 1].cuda().data.cpu().numpy()).reshape(-1, 1)
+        train_data = dataset_npy(DATA_ROOT, SPLIT_ROOT, split, is_transform=True, train=True)
+        eval_loaders = {
+            key: build_loader(
+                dataset_npy(DATA_ROOT, SPLIT_ROOT, split, is_transform=False, **flags),
+                VAL_BATCH_SIZE, shuffle=False,
+            )
+            for key, flags in (("va", {"val": True}), ("fy", {"test3": True}), ("pub", {"test1": True}))
+        }
 
-        lab_np = label3.cuda().data.cpu().numpy()[0:1].reshape(-1, 1)
-        name_t = name1.reshape(-1, 1)[0:1]
+        # The original script exposed one GPU only; DataParallel is unnecessary.
+        model = create_model().to(DEVICE)
+        criteria = tuple(cls().to(DEVICE) for cls in (
+            LabelSmoothingCrossEntropy, Instance_CE, compute_L_CRC, compute_L_PIC,
+        ))
+        optimizer = torch.optim.Adam(
+            (p for p in model.parameters() if p.requires_grad), lr=LR, weight_decay=WEIGHT_DECAY
+        )
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lr_lambda=lambda e: (1 + math.cos(e * math.pi / EPOCHS)) / 2 * (1 - LRF) + LRF,
+        )
 
-        score = np.concatenate([score, cla_np], 0)
-        lab = np.concatenate([lab, lab_np], 0)
-        name = np.concatenate([name, name_t], 0)
+        result_dir = RESULT_ROOT / f"{MODEL_NAME}-{BATCH_SIZE}-{LR}-{SEED}" / split
+        result_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = result_dir / f"{MODEL_NAME}-{BATCH_SIZE}-{LR}-{SEED}-1.csv"
+        predictions = {}
 
-        confusion_matrix.add(torch.mean(pro, dim=0).view(1, 2).detach(), label[0:1].type(torch.LongTensor))
+        with csv_path.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file)
+            writer.writerow(["epoch"] + [f"{key}_{m}" for key in eval_loaders for m in metric_names])
 
-        loss = loss_lsce(bag_pred, label3)
-        loss_av.add(loss.item())
+            for epoch in range(EPOCHS):
+                if epoch >= PSEUDO_LABEL_START:
+                    update_pseudo_labels(train_data, predictions)
 
-    model.train()
-    false_name = np.array(false_name)
-    cm_value = confusion_matrix.value()
-    accuracy =  (cm_value[0][0] + cm_value[1][1]) / (cm_value.sum()+1e-8)
-    spec_c = cm_value[0][0] / (cm_value[0][0] + cm_value[0][1] + 1e-8)
-    sens_c = cm_value[1][1] / (cm_value[1][1] + cm_value[1][0] + 1e-8)
-    if np.isnan(score).any() or np.isinf(score).any():
-        score = np.nan_to_num(score)
-    AUC = roc_auc_score(lab, score)
-    print(score.shape, name.shape)
-    return AUC, accuracy, sens_c, spec_c, loss_av.value()[0],score,lab, false_name, name
+                # Rebuild workers so updated pseudo-labels are visible to the dataset.
+                train_loader = build_loader(train_data, BATCH_SIZE, shuffle=True)
+                draw_path = (
+                    DRAW_ROOT / MODEL_NAME / split / f"epoch_{epoch}_output.txt"
+                    if epoch >= DRAW_START else None
+                )
+                train_metrics, predictions = train_one_epoch(
+                    model, train_loader, optimizer, criteria, draw_path
+                )
+                print(f"Epoch {epoch:03d} | lr={optimizer.param_groups[0]['lr']:.6g} | "
+                      + " | ".join(f"{k}={v:.4f}" for k, v in train_metrics.items()))
+                scheduler.step()
+
+                row = [epoch]
+                # Preserve original per-epoch exports for all three cohorts.
+                # Do not use external cohorts to select hyperparameters or epochs.
+                for key, loader in eval_loaders.items():
+                    metrics, names, scores, labels = val(model, loader, criteria[0])
+                    print(f"{key}: " + " | ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
+                    row.extend(metrics[m] for m in metric_names)
+                    score_path = result_dir / key / f"{BATCH_SIZE}-{LR}-{SEED}-{epoch}{key}_score.csv"
+                    save_scores(score_path, names, scores, labels)
+
+                writer.writerow(row)
+                file.flush()
 
 
-
-if __name__=="__main__":
+if __name__ == "__main__":
     train()
