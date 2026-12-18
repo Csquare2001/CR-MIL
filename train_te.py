@@ -32,7 +32,7 @@ DATA_SPLITS = ["12345", "23451", "34512", "45123", "51234"]
 RESULT_ROOT = Path("./results_xk_xxx/fd-cau")
 DRAW_ROOT = Path("./draw_kl_agg2")
 
-BATCH_SIZE = 8
+BATCH_SIZE = 16
 VAL_BATCH_SIZE = 3
 NUM_WORKERS = 2
 SEED = 42
